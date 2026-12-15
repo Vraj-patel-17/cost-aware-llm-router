@@ -50,24 +50,28 @@ Planned technologies include scikit-learn for learned routing and Streamlit for 
 * Persisted benchmark runs: each run stores its models, a fingerprint of the dataset, and every generated result in SQLite, so results can be re-analyzed without new API calls.
 * Quality evaluation of stored runs through `POST /benchmark/runs/{run_id}/evaluate`. Evaluations are stored per judge model, responses already judged by the current judge are skipped, and a run cannot be evaluated if the dataset has changed since it was created.
 * A per-model run comparison through `GET /benchmark/runs/{run_id}/comparison` reporting success rate, latency, generation cost, pass rate, average judge score, cost per passed query, and whether a model judged itself.
+* An offline routing comparison through `GET /benchmark/runs/{run_id}/routing`. It replays a stored, judged run under four strategies (always-strongest baseline, always-cheapest, rule-based, and an oracle) without any new API calls, and reports pass rate, cost, cost savings, and quality retention against the baseline for the `dev` split, the `test` split, and all queries.
+* A rule-based router that chooses between a cheap and a strong model using only the prompt text (length and keywords), so it can later run on live traffic.
 * Stateless benchmark analysis and evaluation endpoints for ad-hoc use (`/benchmark/run`, `/benchmark/analyze`, `/benchmark/evaluate`, `/benchmark/evaluate-all`).
 * LLM-as-judge quality evaluation using evaluation criteria defined for each benchmark query.
 * A configurable judge model. The candidate model's name is never shown to the judge, and the judge model, token usage, and estimated cost are recorded on every evaluation.
 * Structured evaluation results containing quality scores, pass/fail outcomes, criterion-level assessments, and explanations.
-* Automated tests covering API behavior, model registration, cost calculations, usage persistence, analytics aggregation, benchmark execution and concurrency, run persistence, comparison, quality evaluation, and provider timeouts.
+* Automated tests covering API behavior, model registration, cost calculations, usage persistence, analytics aggregation, benchmark execution and concurrency, run persistence, comparison, routing comparison, quality evaluation, and provider timeouts.
 * Mocked provider tests that do not require live LLM API calls.
 * A GitHub Actions workflow that runs the test suite on every push to `main` and on pull requests.
 
 ## Current Limitations
 
-* Model selection is explicit; automatic cost-aware routing has not yet been implemented.
+* Routing is evaluated offline by replaying stored benchmark results. No live endpoint routes incoming requests to a model automatically yet.
+* The routing comparison covers one cheap and one strong model per call, and only queries that both models generated and the judge evaluated.
+* The rule-based router's length threshold and keywords are untuned starting values. Tune them on `dev` only, then report on `test`.
 * Only Gemini and Groq integrations have been verified against real APIs.
 * Configured token prices are estimates and must be rechecked when provider pricing changes.
 * Estimated costs may differ from actual charges because of free-tier allowances, discounts, provider-specific billing rules, and how each provider counts reasoning tokens.
 * Usage records and benchmark runs are stored locally in SQLite. Schema changes to existing tables will need migrations (for example Alembic); new tables are created automatically on startup.
 * The benchmark dataset contains 40 queries (16 held out as `test`), which is still too small for strong general conclusions about model quality. Difficulty labels are a-priori estimates and should be recalibrated from measured pass rates.
 * Quality evaluation relies on an LLM judge. Its scores may be subjective or inconsistent and should not be treated as ground truth. Several criteria (sentence counts, JSON shape, exact values) could be checked programmatically instead.
-* By default the judge is the Gemini model, which is also a benchmark candidate, so scores for that model may be inflated. Set `JUDGE_MODEL` to a model that is not being benchmarked. The comparison endpoint flags self-judged models.
+* By default the judge is the Gemini model, which is also a benchmark candidate, so scores for that model may be inflated. Set `JUDGE_MODEL` to a model that is not being benchmarked. The comparison endpoints flag self-judged models.
 * Benchmark generations and judge calls made through `/benchmark/runs` are written to the usage table alongside live `/generate` traffic, so `/analytics` mixes the two. The stateless `/benchmark/run` endpoint does not log usage. Separating traffic by source needs a new column and therefore a migration.
 * A benchmark run executes inside a single HTTP request, which will become slow as the dataset grows.
 * The API has no authentication or rate limiting and should not be exposed publicly.
@@ -79,23 +83,33 @@ Planned technologies include scikit-learn for learned routing and Streamlit for 
 
 The project aims to compare cost-aware routing against an always-use-the-strongest-model baseline.
 
-The current benchmark dataset contains 20 queries distributed across four categories:
+The current benchmark dataset contains 40 queries distributed across four categories:
 
 * **Simple:** Straightforward questions.
 * **Reasoning:** Questions requiring logical reasoning.
 * **Coding:** Programming-related tasks.
 * **Extraction:** Tasks that extract specific information from supplied text.
 
-Each query includes evaluation criteria used to assess generated responses.
+Each query includes evaluation criteria used to assess generated responses, a difficulty label, and a `dev` or `test` split.
 
 ### Evaluation Workflow
 
 1. **Generate and store:** Run selected models against the benchmark queries with `POST /benchmark/runs`.
 2. **Evaluate quality:** Judge the stored responses with `POST /benchmark/runs/{run_id}/evaluate`. Re-running it resumes where it left off; add `?force=true` to re-judge everything.
 3. **Compare:** Use `GET /benchmark/runs/{run_id}/comparison` to see cost, latency, and quality per model.
-4. **Inspect:** Use `GET /benchmark/runs` and `GET /benchmark/runs/{run_id}` to list runs and view stored responses.
+4. **Compare routing strategies:** Use `GET /benchmark/runs/{run_id}/routing` to replay the run under the baseline, cheapest, rule-based, and oracle strategies. Adjust the router using the `dev` rows only, then read the `test` rows once.
+5. **Inspect:** Use `GET /benchmark/runs` and `GET /benchmark/runs/{run_id}` to list runs and view stored responses.
 
 The stateless endpoints (`/benchmark/run`, `/benchmark/analyze`, `/benchmark/evaluate`, `/benchmark/evaluate-all`) remain available for ad-hoc experiments that should not be stored.
+
+### Routing Strategies
+
+| Strategy           | Behavior                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| `always_strongest` | Sends every query to the strong model. This is the baseline.                             |
+| `always_cheapest`  | Sends every query to the cheap model. This is the quality floor.                         |
+| `rule_based`       | Sends long prompts, or prompts containing certain keywords, to the strong model.         |
+| `oracle`           | Picks the cheaper passing model for each query. This is an upper bound on savings, not a deployable router. |
 
 ### Key Metrics
 
@@ -106,17 +120,17 @@ The stateless endpoints (`/benchmark/run`, `/benchmark/analyze`, `/benchmark/eva
 * **Judge cost:** Estimated evaluation cost per response, tracked separately from generation cost.
 * **Latency:** Time required to generate responses.
 * **Cost savings:** Reduction in estimated costs relative to the baseline.
-* **Quality retention:** Whether a cheaper model maintains acceptable response quality compared with the baseline.
+* **Quality retention:** Passed queries as a percentage of the baseline's passed queries.
 
-The current evaluation infrastructure provides the foundation for comparing models. Establishing a reliable baseline and implementing cost-aware routing remain future milestones. The 20-query dataset is an initial development benchmark, not sufficient evidence of general model performance.
+The 40-query dataset is a development benchmark, not sufficient evidence of general model performance.
 
 ## Project Status
 
-**Current phase:** Benchmarking and quality evaluation.
+**Current phase:** Routing evaluation.
 
-The project currently supports concurrent model execution, estimated cost calculation, SQLite usage logging, usage analytics, persisted benchmark runs, resumable quality evaluation with a configurable judge, and per-model run comparison.
+The project supports concurrent model execution, estimated cost calculation, SQLite usage logging, usage analytics, persisted benchmark runs, resumable quality evaluation with a configurable judge, per-model run comparison, and an offline comparison of routing strategies against the strongest-model baseline.
 
-The next major milestone is to implement and evaluate a cost-aware routing strategy using measured quality, latency, and cost rather than assuming that cheaper models are sufficient for every query.
+The next major milestone is to run the routing comparison on a judged run with a judge that is not a benchmark candidate, tune the rule-based router on `dev`, and report cost savings and quality retention on `test`.
 
 ## Roadmap
 
@@ -135,13 +149,14 @@ The next major milestone is to implement and evaluate a cost-aware routing strat
 * [x] Persist benchmark runs and evaluation results
 * [x] Per-model run comparison
 * [x] Continuous integration (tests on every push and pull request)
+* [x] Establish an always-use-the-strongest-model baseline
+* [x] Compute an oracle router (cheapest passing model per query) as a savings ceiling
+* [x] Implement rule-based cost-aware routing (offline replay)
 * [ ] Use a judge model that is not a benchmark candidate
-* [ ] Expand and validate the benchmark dataset (harder prompts, dev/test split)
+* [ ] Expand and validate the benchmark dataset (harder prompts, recalibrated difficulty labels)
 * [ ] Score objective criteria programmatically and calibrate the judge against human grading
-* [ ] Establish an always-use-the-strongest-model baseline
-* [ ] Compute an oracle router (cheapest passing model per query) as a savings ceiling
-* [ ] Implement rule-based cost-aware routing
-* [ ] Compare routing strategies against the baseline
+* [ ] Compare routing strategies against the baseline on a judged run and report results
+* [ ] Serve the router on live requests
 * [ ] Evaluate a learned routing strategy
 * [ ] Add authentication and rate limiting
 * [ ] Add response caching, retries, and fallback handling
@@ -161,6 +176,7 @@ The next major milestone is to implement and evaluate a cost-aware routing strat
 | GET    | `/benchmark/runs/{run_id}`             | Retrieve a stored run with its results                          |
 | POST   | `/benchmark/runs/{run_id}/evaluate`    | Judge the stored results of a run (resumable)                   |
 | GET    | `/benchmark/runs/{run_id}/comparison`  | Compare models in a run on cost, latency, and quality           |
+| GET    | `/benchmark/runs/{run_id}/routing`     | Replay a run under routing strategies and compare to the baseline |
 | POST   | `/benchmark/run`                       | Generate benchmark responses without storing them               |
 | POST   | `/benchmark/analyze`                   | Calculate aggregate and category-level benchmark metrics        |
 | POST   | `/benchmark/evaluate`                  | Evaluate one generated response against its criteria            |
@@ -190,6 +206,12 @@ Evaluate the run and compare the models (replace `<run_id>` with the `run_id` re
 RUN_ID=<run_id>
 curl -X POST http://127.0.0.1:8000/benchmark/runs/$RUN_ID/evaluate
 curl http://127.0.0.1:8000/benchmark/runs/$RUN_ID/comparison
+```
+
+Compare routing strategies on the same run (`min_words` is optional):
+
+```bash
+curl "http://127.0.0.1:8000/benchmark/runs/$RUN_ID/routing?cheap_model=gemini/gemini-3.5-flash-lite&strong_model=groq/openai/gpt-oss-120b&min_words=40"
 ```
 
 ## Configuration
@@ -243,7 +265,8 @@ app/
 │   ├── benchmark_analysis.py
 │   ├── benchmark_evaluation.py
 │   ├── benchmark_evaluation_run.py
-│   └── benchmark_run.py
+│   ├── benchmark_run.py
+│   └── routing.py
 ├── services/
 │   ├── model_service.py
 │   ├── cost_service.py
@@ -256,7 +279,9 @@ app/
 │   ├── benchmark_evaluation_run_service.py
 │   ├── benchmark_run_service.py
 │   ├── benchmark_comparison_service.py
-│   └── benchmark_usage.py
+│   ├── benchmark_usage.py
+│   ├── routing_strategies.py
+│   └── routing_comparison_service.py
 └── main.py
 
 data/
@@ -289,6 +314,7 @@ tests/
 ├── test_benchmark_runs_api.py
 ├── test_benchmark_usage_logging.py
 ├── test_concurrency.py
+├── test_routing_comparison_service.py
 └── test_routes.py
 
 pyproject.toml

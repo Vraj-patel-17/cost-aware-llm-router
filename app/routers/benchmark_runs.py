@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -19,6 +19,7 @@ from app.schemas.benchmark_run import (
     BenchmarkRunDetail,
     BenchmarkRunSummary,
 )
+from app.schemas.routing import RoutingComparison
 from app.services.benchmark_comparison_service import (
     BenchmarkComparisonService,
 )
@@ -36,6 +37,10 @@ from app.services.benchmark_usage import (
     build_judge_usage,
     record_usage_safely,
 )
+from app.services.routing_comparison_service import (
+    RoutingComparisonService,
+)
+from app.services.routing_strategies import DEFAULT_MIN_WORDS
 
 logger = logging.getLogger(__name__)
 
@@ -229,4 +234,52 @@ def compare_benchmark_run(
             run_id,
             judge_model=judge,
         ),
+    )
+
+
+@router.get("/{run_id}/routing", response_model=RoutingComparison)
+def compare_routing_strategies(
+    run_id: str,
+    cheap_model: str,
+    strong_model: str,
+    judge_model: str | None = None,
+    min_words: int = Query(default=DEFAULT_MIN_WORDS, ge=1),
+    db: Session = Depends(get_db),
+) -> RoutingComparison:
+    validate_benchmark_models([cheap_model, strong_model])
+
+    run_service = BenchmarkRunService(db)
+    run = run_service.get_run(run_id)
+
+    if run is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Benchmark run not found.",
+        )
+
+    queries = BenchmarkService().load_queries()
+
+    if BenchmarkService.dataset_hash(queries) != run.dataset_hash:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The benchmark dataset has changed since this run "
+                "was created."
+            ),
+        )
+
+    judge = judge_model or settings.judge_model or settings.gemini_model
+
+    return RoutingComparisonService().compare(
+        run_id=run_id,
+        judge_model=judge,
+        queries=queries,
+        results=run_service.get_results(run_id),
+        evaluations=run_service.get_evaluations(
+            run_id,
+            judge_model=judge,
+        ),
+        cheap_model=cheap_model,
+        strong_model=strong_model,
+        min_words=min_words,
     )

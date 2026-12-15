@@ -17,6 +17,7 @@ EXPECTED_ROUTES = {
     ("GET", "/benchmark/runs/{run_id}"),
     ("POST", "/benchmark/runs/{run_id}/evaluate"),
     ("GET", "/benchmark/runs/{run_id}/comparison"),
+    ("GET", "/benchmark/runs/{run_id}/routing"),
 }
 
 EXPECTED_TABLES = {
@@ -38,7 +39,6 @@ def test_all_expected_routes_are_registered():
     missing = EXPECTED_ROUTES - registered
 
     assert not missing, f"Missing routes: {sorted(missing)}"
-
 
 def test_importing_main_registers_all_tables():
     assert EXPECTED_TABLES <= set(Base.metadata.tables)
