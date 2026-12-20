@@ -31,8 +31,6 @@ This project explores whether intelligent model selection can reduce inference c
 * **CI:** GitHub Actions
 * **Dependency management:** uv
 
-Planned technologies include scikit-learn for learned routing and Streamlit for benchmark visualization.
-
 ## Current Implementation
 
 * FastAPI application with health-check, model-generation, analytics, and benchmark endpoints.
@@ -47,6 +45,7 @@ Planned technologies include scikit-learn for learned routing and Streamlit for 
 * Per-model usage analytics through `GET /analytics/models`.
 * A benchmark dataset containing 40 queries across four categories (simple, reasoning, coding, and information extraction). Each query has a difficulty label (easy, medium, hard) and a dev/test split, so routers can be built on `dev` queries and reported on held-out `test` queries.
 * Concurrent benchmark execution with a configurable concurrency limit and support for running selected models against the same query dataset.
+* Automatic retries for temporary provider errors (rate limits and "service unavailable"), so a free-tier rate limit does not turn into a failed benchmark result.
 * Persisted benchmark runs: each run stores its models, a fingerprint of the dataset, and every generated result in SQLite, so results can be re-analyzed without new API calls.
 * Quality evaluation of stored runs through `POST /benchmark/runs/{run_id}/evaluate`. Evaluations are stored per judge model, responses already judged by the current judge are skipped, and a run cannot be evaluated if the dataset has changed since it was created.
 * A per-model run comparison through `GET /benchmark/runs/{run_id}/comparison` reporting success rate, latency, generation cost, pass rate, average judge score, cost per passed query, and whether a model judged itself.
@@ -56,8 +55,7 @@ Planned technologies include scikit-learn for learned routing and Streamlit for 
 * LLM-as-judge quality evaluation using evaluation criteria defined for each benchmark query.
 * A configurable judge model. The candidate model's name is never shown to the judge, and the judge model, token usage, and estimated cost are recorded on every evaluation.
 * Structured evaluation results containing quality scores, pass/fail outcomes, criterion-level assessments, and explanations.
-* Automated tests covering API behavior, model registration, cost calculations, usage persistence, analytics aggregation, benchmark execution and concurrency, run persistence, comparison, routing comparison, quality evaluation, and provider timeouts.
-* Mocked provider tests that do not require live LLM API calls.
+* Automated tests with mocked providers (no API keys needed) covering the API, cost calculation, usage logging, benchmark execution and retries, run persistence, comparison, routing comparison, and quality evaluation.
 * A GitHub Actions workflow that runs the test suite on every push to `main` and on pull requests.
 
 ## Current Limitations
@@ -66,24 +64,22 @@ Planned technologies include scikit-learn for learned routing and Streamlit for 
 * The routing comparison covers one cheap and one strong model per call, and only queries that both models generated and the judge evaluated.
 * The rule-based router's length threshold and keywords are untuned starting values. Tune them on `dev` only, then report on `test`.
 * Only Gemini and Groq integrations have been verified against real APIs.
-* Configured token prices are estimates and must be rechecked when provider pricing changes.
-* Estimated costs may differ from actual charges because of free-tier allowances, discounts, provider-specific billing rules, and how each provider counts reasoning tokens.
-* Usage records and benchmark runs are stored locally in SQLite. Schema changes to existing tables will need migrations (for example Alembic); new tables are created automatically on startup.
-* The benchmark dataset contains 40 queries (16 held out as `test`), which is still too small for strong general conclusions about model quality. Difficulty labels are a-priori estimates and should be recalibrated from measured pass rates.
-* Quality evaluation relies on an LLM judge. Its scores may be subjective or inconsistent and should not be treated as ground truth. Several criteria (sentence counts, JSON shape, exact values) could be checked programmatically instead.
-* By default the judge is the Gemini model, which is also a benchmark candidate, so scores for that model may be inflated. Set `JUDGE_MODEL` to a model that is not being benchmarked. The comparison endpoints flag self-judged models.
-* Benchmark generations and judge calls made through `/benchmark/runs` are written to the usage table alongside live `/generate` traffic, so `/analytics` mixes the two. The stateless `/benchmark/run` endpoint does not log usage. Separating traffic by source needs a new column and therefore a migration.
-* A benchmark run executes inside a single HTTP request, which will become slow as the dataset grows.
+* Configured token prices are estimates and must be rechecked when provider pricing changes. Estimated costs may differ from actual charges because of free-tier allowances and how providers count reasoning tokens.
+* On free API tiers a full benchmark run takes several minutes, because rate-limited requests wait and retry. A run executes inside a single HTTP request.
+* Usage records and benchmark runs are stored locally in SQLite. Changes to existing tables would need migrations (for example Alembic); new tables are created automatically on startup.
+* The benchmark dataset contains 40 queries (16 held out as `test`), which is too small for strong general conclusions. Difficulty labels are estimates and should be recalibrated from measured pass rates.
+* Quality evaluation relies on an LLM judge, whose scores may be subjective or inconsistent and should not be treated as ground truth.
+* By default the judge is the Gemini model, which is also a benchmark candidate, so its scores may be inflated. Set `JUDGE_MODEL` to a model that is not being benchmarked. The comparison endpoints flag self-judged models.
+* Benchmark generations and judge calls made through `/benchmark/runs` are written to the usage table alongside live `/generate` traffic, so `/analytics` mixes the two.
 * The API has no authentication or rate limiting and should not be exposed publicly.
-* Response caching, automatic fallback and retries, a learned routing strategy, and a Streamlit dashboard have not yet been implemented.
 
 ## Evaluation Plan
 
 ### Evaluation Strategy
 
-The project aims to compare cost-aware routing against an always-use-the-strongest-model baseline.
+The project compares cost-aware routing against an always-use-the-strongest-model baseline.
 
-The current benchmark dataset contains 40 queries distributed across four categories:
+The benchmark dataset contains 40 queries distributed across four categories:
 
 * **Simple:** Straightforward questions.
 * **Reasoning:** Questions requiring logical reasoning.
@@ -99,6 +95,8 @@ Each query includes evaluation criteria used to assess generated responses, a di
 3. **Compare:** Use `GET /benchmark/runs/{run_id}/comparison` to see cost, latency, and quality per model.
 4. **Compare routing strategies:** Use `GET /benchmark/runs/{run_id}/routing` to replay the run under the baseline, cheapest, rule-based, and oracle strategies. Adjust the router using the `dev` rows only, then read the `test` rows once.
 5. **Inspect:** Use `GET /benchmark/runs` and `GET /benchmark/runs/{run_id}` to list runs and view stored responses.
+
+A run can only be evaluated while `data/benchmark_queries.json` is unchanged. If the dataset is edited after a run is created, the API returns `409 Conflict` and a new run must be created.
 
 The stateless endpoints (`/benchmark/run`, `/benchmark/analyze`, `/benchmark/evaluate`, `/benchmark/evaluate-all`) remain available for ad-hoc experiments that should not be stored.
 
@@ -128,9 +126,9 @@ The 40-query dataset is a development benchmark, not sufficient evidence of gene
 
 **Current phase:** Routing evaluation.
 
-The project supports concurrent model execution, estimated cost calculation, SQLite usage logging, usage analytics, persisted benchmark runs, resumable quality evaluation with a configurable judge, per-model run comparison, and an offline comparison of routing strategies against the strongest-model baseline.
+The project supports concurrent model execution with retries, estimated cost calculation, SQLite usage logging, usage analytics, persisted benchmark runs, resumable quality evaluation with a configurable judge, per-model run comparison, and an offline comparison of routing strategies against the strongest-model baseline.
 
-The next major milestone is to run the routing comparison on a judged run with a judge that is not a benchmark candidate, tune the rule-based router on `dev`, and report cost savings and quality retention on `test`.
+The next milestone is to run the routing comparison on a judged run with a judge that is not a benchmark candidate, tune the rule-based router on `dev`, and report cost savings and quality retention on `test`.
 
 ## Roadmap
 
@@ -140,28 +138,21 @@ The next major milestone is to run the routing comparison on a judged run with a
 * [x] Token usage and estimated cost calculation
 * [x] SQLite usage logging
 * [x] Aggregate and per-model usage analytics
-* [x] Initial benchmark dataset
+* [x] Benchmark dataset with difficulty labels and a dev/test split
 * [x] Benchmark execution and result analysis
 * [x] LLM-as-judge quality evaluation
-* [x] Batch benchmark evaluation
-* [x] Concurrent benchmark execution with request timeouts
+* [x] Concurrent benchmark execution with request timeouts and retries
 * [x] Track evaluator token usage and costs separately
 * [x] Persist benchmark runs and evaluation results
 * [x] Per-model run comparison
 * [x] Continuous integration (tests on every push and pull request)
-* [x] Establish an always-use-the-strongest-model baseline
-* [x] Compute an oracle router (cheapest passing model per query) as a savings ceiling
-* [x] Implement rule-based cost-aware routing (offline replay)
-* [ ] Use a judge model that is not a benchmark candidate
-* [ ] Expand and validate the benchmark dataset (harder prompts, recalibrated difficulty labels)
-* [ ] Score objective criteria programmatically and calibrate the judge against human grading
-* [ ] Compare routing strategies against the baseline on a judged run and report results
-* [ ] Serve the router on live requests
-* [ ] Evaluate a learned routing strategy
-* [ ] Add authentication and rate limiting
-* [ ] Add response caching, retries, and fallback handling
-* [ ] Build a Streamlit analytics dashboard
-* [ ] Improve deployment (containerization and hosting)
+* [x] Always-use-the-strongest-model baseline
+* [x] Oracle router (cheapest passing model per query) as a savings ceiling
+* [x] Rule-based cost-aware routing (offline replay)
+* [ ] Judge with a model that is not a benchmark candidate
+* [ ] Tune the rule-based router on `dev` and report results on `test`
+* [ ] Route live requests with the rule-based router
+* [ ] Optional: Streamlit page showing the routing comparison
 
 ## API Endpoints
 
@@ -192,7 +183,7 @@ curl -X POST http://127.0.0.1:8000/generate \
   -d '{"model": "groq/openai/gpt-oss-120b", "prompt": "Explain what an API is in one sentence."}'
 ```
 
-Create a stored benchmark run:
+Create a stored benchmark run (this takes a few minutes on free API tiers):
 
 ```bash
 curl -X POST http://127.0.0.1:8000/benchmark/runs \
@@ -200,7 +191,7 @@ curl -X POST http://127.0.0.1:8000/benchmark/runs \
   -d '{"model_names": ["gemini/gemini-3.5-flash-lite", "groq/openai/gpt-oss-120b"]}'
 ```
 
-Evaluate the run and compare the models (replace `<run_id>` with the `run_id` returned above):
+Evaluate the run and compare the models (replace `<run_id>` with the `run_id` returned above, without quotes):
 
 ```bash
 RUN_ID=<run_id>
@@ -224,10 +215,10 @@ Settings are read from environment variables or a `.env` file (see `.env.example
 | `GROQ_API_KEY`            | none                             | API key for Groq models                                              |
 | `GEMINI_MODEL`            | `gemini/gemini-3.5-flash-lite`   | Gemini model ID                                                      |
 | `GROQ_MODEL`              | `groq/openai/gpt-oss-120b`       | Groq model ID                                                        |
-| `JUDGE_MODEL`             | falls back to `GEMINI_MODEL`     | Model used as the LLM judge. Prefer one that is not being benchmarked |
+| `JUDGE_MODEL`             | falls back to `GEMINI_MODEL`     | Model used as the LLM judge. Prefer one that is not being benchmarked, for example `groq/qwen/qwen3.8-27b` |
 | `DATABASE_URL`            | `sqlite:///./router.db`          | Database used for usage records and benchmark runs                   |
 | `REQUEST_TIMEOUT_SECONDS` | `60`                             | Timeout for each provider request                                    |
-| `BENCHMARK_CONCURRENCY`   | `4`                              | Maximum concurrent provider calls during benchmarks and evaluation   |
+| `BENCHMARK_CONCURRENCY`   | `4`                              | Maximum concurrent provider calls. Lower it to `1` if a provider keeps returning rate-limit errors |
 
 If `JUDGE_MODEL` is a model other than the two defaults, the provider is taken from its ID prefix (for example `gemini/...` or `groq/...`). Add its token prices to `app/core/model_pricing.py` to track judge cost.
 
@@ -304,6 +295,7 @@ tests/
 ├── test_analytics_service.py
 ├── test_benchmark_dataset.py
 ├── test_benchmark_runner.py
+├── test_benchmark_retry.py
 ├── test_benchmark_analysis_service.py
 ├── test_benchmark_evaluation.py
 ├── test_benchmark_evaluation_service.py
