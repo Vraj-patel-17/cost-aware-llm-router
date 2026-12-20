@@ -17,4 +17,8 @@ MODEL_PRICING: dict[str, ModelPricing] = {
         "input": 0.15,
         "output": 0.60,
     },
+    "groq/qwen/qwen3.8-27b": {
+        "input": 0.80,
+        "output": 4.00,
+    },
 }
